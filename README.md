@@ -4,7 +4,6 @@ An example OpenCode setup repo that captures the workflow I am using right now.
 
 It is intentionally small:
 
-- my shared `AGENTS.md`
 - my four named agents (`wit`, `golem`, `kimi`, `max`)
 - the spec and review skills I lean on most
 - a minimal `opencode.jsonc`
@@ -16,8 +15,6 @@ This is not a "one true way" to use OpenCode. It is just a practical, shareable 
 
 ```text
 .
-├── AGENTS.md
-├── ARTICLE.md
 ├── README.md
 ├── assistant
 ├── opencode.jsonc
