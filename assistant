@@ -1,0 +1,193 @@
+#!/usr/bin/env bash
+
+export OPENCODE_DISABLE_CLAUDE_CODE="${OPENCODE_DISABLE_CLAUDE_CODE:-1}"
+HOSTNAME="${ASSISTANT_HOSTNAME:-localhost}"
+PORT="${ASSISTANT_PORT:-4096}"
+SESSIONS_FILE="${ASSISTANT_SESSIONS_FILE:-$HOME/.local/share/assistant/sessions.json}"
+
+mkdir -p "$(dirname "$SESSIONS_FILE")"
+[ -f "$SESSIONS_FILE" ] || echo '{}' > "$SESSIONS_FILE"
+
+is_running() {
+    pgrep -f "opencode serve" > /dev/null
+}
+
+start_server() {
+    nohup opencode serve --hostname "$HOSTNAME" --port "$PORT" > /tmp/opencode.log 2>&1 &
+    sleep 1
+}
+
+stop_server() {
+    pkill -f "opencode serve"
+}
+
+get_session() {
+    local name="$1"
+    jq -r --arg name "$name" '.[$name] // empty | "\(.id)|\(.dir)"' "$SESSIONS_FILE" 2>/dev/null
+}
+
+save_session() {
+    local name="$1"
+    local session_id="$2"
+    local dir="$3"
+    local tmp
+    tmp=$(mktemp)
+    jq --arg name "$name" --arg id "$session_id" --arg dir "$dir" \
+        '.[$name] = {id: $id, dir: $dir}' "$SESSIONS_FILE" > "$tmp" && mv "$tmp" "$SESSIONS_FILE"
+}
+
+get_latest_session_for_dir() {
+    local dir="$1"
+    local since_ms="${2:-0}"
+    opencode session list --format json 2>/dev/null | \
+        jq -r --arg dir "$dir" --argjson since "$since_ms" '
+          [ .[]
+            | select(.directory == $dir)
+            | select(.parentID == null)
+            | select((.time.updated // .time.created // .created // 0) >= $since)
+          ]
+          | sort_by(.time.updated // .time.created // .created // 0)
+          | last
+          | .id // empty
+        '
+}
+
+update_mapping_after_exit() {
+    local name="$1"
+    local dir="$2"
+    local old_id="$3"
+    local start_ms="$4"
+
+    local new_id
+    new_id="$(get_latest_session_for_dir "$dir" "$start_ms")"
+    if [[ -z "$new_id" ]]; then
+        if [[ -z "$old_id" ]]; then
+            echo "Warning: Could not find session to save"
+        fi
+        return
+    fi
+    if [[ "$new_id" != "$old_id" ]]; then
+        save_session "$name" "$new_id" "$dir"
+        echo "Saved session '$name' -> $new_id"
+    fi
+}
+
+list_sessions() {
+    echo "Named sessions:"
+    jq -r 'to_entries[] | "  \(.key): \(.value.id) (\(.value.dir))"' "$SESSIONS_FILE"
+}
+
+delete_session() {
+    local name="$1"
+    local tmp
+    tmp=$(mktemp)
+    jq --arg name "$name" 'del(.[$name])' "$SESSIONS_FILE" > "$tmp" && mv "$tmp" "$SESSIONS_FILE"
+    echo "Removed session mapping: $name"
+}
+
+SESSION_NAME=""
+NEW_SESSION=""
+ACTION=""
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --session|-s)
+            SESSION_NAME="$2"
+            shift 2
+            ;;
+        --new|-n)
+            NEW_SESSION=1
+            shift
+            ;;
+        restart|stop|status|sessions|forget)
+            ACTION="$1"
+            shift
+            if [[ "$ACTION" == "forget" && -n "$1" ]]; then
+                SESSION_NAME="$1"
+                shift
+            fi
+            ;;
+        *)
+            if [[ "$ACTION" == "forget" && -z "$SESSION_NAME" ]]; then
+                SESSION_NAME="$1"
+            fi
+            shift
+            ;;
+    esac
+done
+
+if [[ -n "$NEW_SESSION" && -z "$SESSION_NAME" ]]; then
+    echo "Usage: assistant -s <session-name> [-n|--new]"
+    exit 1
+fi
+
+case "$ACTION" in
+    restart)
+        echo "Restarting assistant..."
+        stop_server
+        sleep 1
+        start_server
+        echo "Assistant running at $HOSTNAME:$PORT"
+        ;;
+    stop)
+        echo "Stopping assistant..."
+        stop_server
+        ;;
+    status)
+        if is_running; then
+            echo "Assistant running ($(pgrep -f 'opencode serve'))"
+        else
+            echo "Assistant not running"
+        fi
+        ;;
+    sessions)
+        list_sessions
+        ;;
+    forget)
+        if [[ -z "$SESSION_NAME" ]]; then
+            echo "Usage: assistant forget <session-name>"
+            exit 1
+        fi
+        delete_session "$SESSION_NAME"
+        ;;
+    *)
+        if ! is_running; then
+            echo "Starting assistant..."
+            start_server
+        fi
+
+        if [[ -n "$SESSION_NAME" ]]; then
+            current_dir="$(pwd)"
+            session_info=$(get_session "$SESSION_NAME")
+            session_id=""
+            session_dir=""
+
+            if [[ -n "$NEW_SESSION" ]]; then
+                if [[ -n "$session_info" ]]; then
+                    delete_session "$SESSION_NAME"
+                fi
+                session_dir="$current_dir"
+                echo "Creating new session '$SESSION_NAME' in $session_dir"
+            elif [[ -n "$session_info" ]]; then
+                session_id="${session_info%%|*}"
+                session_dir="${session_info##*|}"
+                echo "Resuming session '$SESSION_NAME' in $session_dir"
+            else
+                session_dir="$current_dir"
+                echo "Creating new session '$SESSION_NAME' in $session_dir"
+            fi
+
+            start_ms=$(( $(date +%s) * 1000 ))
+
+            if [[ -n "$session_id" ]]; then
+                opencode attach "http://$HOSTNAME:$PORT" --session "$session_id" --dir "$session_dir"
+            else
+                opencode attach "http://$HOSTNAME:$PORT" --dir "$session_dir"
+            fi
+
+            update_mapping_after_exit "$SESSION_NAME" "$session_dir" "$session_id" "$start_ms"
+        else
+            opencode attach "http://$HOSTNAME:$PORT"
+        fi
+        ;;
+esac
